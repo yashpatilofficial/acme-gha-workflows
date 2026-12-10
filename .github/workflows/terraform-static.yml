@@ -47,8 +47,10 @@ jobs:
           terraform validate
       - name: tflint
         working-directory: ${{ matrix.dir }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids API rate limits while downloading rulesets
         run: |
-          tflint --init
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
           tflint --format compact --config "$GITHUB_WORKSPACE/.tflint.hcl"
 
   checkov:
