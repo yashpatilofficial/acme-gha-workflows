@@ -1,0 +1,48 @@
+name: floci-integration
+# Applies the caller's Terraform against the Floci emulator, runs its checks, then destroys.
+# The caller provides Make targets so each repo decides what "apply all" means.
+on:
+  workflow_call:
+    inputs:
+      apply-target:
+        type: string
+        default: ci-apply
+      verify-target:
+        type: string
+        default: ci-verify
+      destroy-target:
+        type: string
+        default: ci-destroy
+      terraform-version:
+        type: string
+        default: "1.16.0"
+      floci-image:
+        type: string
+        default: floci/floci:2.6.0
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+      - uses: yashpatilofficial/acme-gha-workflows/.github/actions/floci-up@v1
+        with:
+          image: ${{ inputs.floci-image }}
+      - name: apply
+        run: make ${{ inputs.apply-target }}
+      - name: verify
+        run: make ${{ inputs.verify-target }}
+      - name: destroy
+        if: always()
+        run: make ${{ inputs.destroy-target }} || true
+      - name: floci logs
+        if: failure()
+        run: docker logs floci 2>&1 | tail -300
