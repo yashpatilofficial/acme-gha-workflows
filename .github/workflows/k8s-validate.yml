@@ -14,6 +14,10 @@ on:
       policies-path:
         type: string
         default: addons/kyverno-policies/base
+      policy-values:
+        description: Kyverno CLI values file (namespace labels for namespaceSelector), relative to the caller repo
+        type: string
+        default: ""
       kubernetes-version:
         type: string
         default: "1.34.0"
@@ -39,6 +43,7 @@ jobs:
           OVERLAYS: ${{ inputs.overlays }}
           K8S: ${{ inputs.kubernetes-version }}
           POLICIES: .policies/${{ inputs.policies-path }}
+          POLICY_VALUES: ${{ inputs.policy-values }}
         run: |
           set -euo pipefail
           for dir in $(echo "$OVERLAYS" | jq -r '.[]'); do
@@ -49,8 +54,13 @@ jobs:
               -schema-location default \
               -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
               -skip CustomResourceDefinition "$out"
-            if [ -d "$POLICIES" ]; then
-              kyverno apply "$POLICIES" --resource "$out" --remove-color --policy-report=false
+            # Admission policies only judge workloads and namespaces; custom resources would need their CRDs.
+            workloads="${out%.yaml}.workloads.yaml"
+            yq 'select(.kind == "Pod" or .kind == "Deployment" or .kind == "StatefulSet" or .kind == "DaemonSet" or .kind == "Job" or .kind == "CronJob" or .kind == "Namespace")' "$out" > "$workloads"
+            if [ -d "$POLICIES" ] && [ -s "$workloads" ]; then
+              args=()
+              [ -n "$POLICY_VALUES" ] && args+=(--values-file "$POLICY_VALUES")
+              kyverno apply "$POLICIES" --resource "$workloads" --remove-color --policy-report=false "${args[@]}"
             fi
             echo "::endgroup::"
           done
