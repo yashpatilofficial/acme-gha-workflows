@@ -1,0 +1,146 @@
+name: container-publish
+# Native multi-arch build (no QEMU) -> manifest list -> Trivy gate -> SBOM -> cosign keyless signature.
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image name under ghcr.io/<owner>/, e.g. acme-api.
+        type: string
+        required: true
+      context:
+        type: string
+        default: .
+      dockerfile:
+        type: string
+        default: Dockerfile
+      build-args:
+        type: string
+        default: ""
+      push:
+        description: false builds and scans only (pull requests).
+        type: boolean
+        default: true
+    outputs:
+      tag:
+        value: ${{ jobs.merge.outputs.tag }}
+      digest:
+        value: ${{ jobs.merge.outputs.digest }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: inputs.push
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: name
+        run: echo "ref=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ inputs.build-args }}
+          provenance: mode=max
+          outputs: type=image,name=${{ steps.name.outputs.ref }},push-by-digest=true,name-canonical=true,push=${{ inputs.push }}
+          cache-from: type=gha,scope=${{ inputs.image }}-${{ matrix.runner }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image }}-${{ matrix.runner }}
+      - name: export digest
+        if: inputs.push
+        run: |
+          mkdir -p /tmp/digests
+          d="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${d#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.push
+        with:
+          name: digest-${{ inputs.image }}-${{ matrix.runner }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  merge:
+    if: inputs.push
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signing via GitHub OIDC
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-${{ inputs.image }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: tag
+        # Immutable, sortable tag: <yyyymmdd>-<short sha>. "latest" is never published.
+        run: echo "tag=$(date -u +%Y%m%d)-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+      - id: name
+        run: echo "ref=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+      - name: create manifest list
+        working-directory: /tmp/digests
+        run: |
+          refs=()
+          for d in *; do refs+=("${{ steps.name.outputs.ref }}@sha256:$d"); done
+          docker buildx imagetools create -t "${{ steps.name.outputs.ref }}:${{ steps.tag.outputs.tag }}" "${refs[@]}"
+      - id: digest
+        run: |
+          d=$(docker buildx imagetools inspect "${{ steps.name.outputs.ref }}:${{ steps.tag.outputs.tag }}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$d" >> "$GITHUB_OUTPUT"
+      - name: trivy gate (fixable HIGH/CRITICAL fail the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.name.outputs.ref }}@${{ steps.digest.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: sbom
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.name.outputs.ref }}@${{ steps.digest.outputs.digest }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          skip-setup-trivy: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: sign and attest
+        env:
+          REF: ${{ steps.name.outputs.ref }}@${{ steps.digest.outputs.digest }}
+        run: |
+          cosign sign --yes "$REF"
+          cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$REF"
+      - name: summary
+        run: |
+          echo "### ${{ inputs.image }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${{ steps.name.outputs.ref }}:${{ steps.tag.outputs.tag }}\` (\`${{ steps.digest.outputs.digest }}\`), signed" >> "$GITHUB_STEP_SUMMARY"

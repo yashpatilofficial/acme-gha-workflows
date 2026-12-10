@@ -1,0 +1,32 @@
+name: floci-up
+description: Start the Floci AWS emulator on a shared Docker network so k3d nodes and emulated services can reach each other.
+inputs:
+  image:
+    description: Floci image (pin a version, not latest).
+    default: floci/floci:2.6.0
+  network:
+    description: Docker network shared with RDS/MSK containers and the k3d cluster.
+    default: acme
+runs:
+  using: composite
+  steps:
+    - name: Start Floci
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        NETWORK: ${{ inputs.network }}
+      run: |
+        set -euo pipefail
+        docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create "$NETWORK"
+        docker run -d --name floci --network "$NETWORK" -u root \
+          -p 4566:4566 -p 7001-7010:7001-7010 \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          -e FLOCI_HOSTNAME=floci \
+          -e FLOCI_SERVICES_DOCKER_NETWORK="$NETWORK" \
+          -e FLOCI_SERVICES_EKS_MOCK=true \
+          "$IMAGE"
+        for i in $(seq 1 60); do curl -sf http://localhost:4566/_floci/health >/dev/null && break; sleep 2; done
+        curl -sf http://localhost:4566/_floci/health >/dev/null
+        echo "AWS_ENDPOINT_URL=http://localhost:4566" >> "$GITHUB_ENV"
+        echo "AWS_SECRET_ACCESS_KEY=test" >> "$GITHUB_ENV"
+        echo "AWS_DEFAULT_REGION=us-east-1" >> "$GITHUB_ENV"
