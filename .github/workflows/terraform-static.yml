@@ -10,6 +10,9 @@ on:
       terraform-version:
         type: string
         default: "1.16.0"
+      checkov-version:
+        type: string
+        default: "3.4.14"
       checkov-config:
         description: Path to a checkov config file in the caller repo (skips documented exceptions).
         type: string
@@ -59,7 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: checkov
         run: |
-          pipx install checkov==3.2.* >/dev/null
+          pipx install "checkov==${{ inputs.checkov-version }}" >/dev/null
           args=(-d . --framework terraform --quiet --compact)
           if [ -f "${{ inputs.checkov-config }}" ]; then args+=(--config-file "${{ inputs.checkov-config }}"); fi
           checkov "${args[@]}"
